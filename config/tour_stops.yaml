@@ -7,8 +7,8 @@ navigation_enabled: true
 
 tour_stops:
   - name: "DOORWAY"
-    x: -7.162113189697266
-    y: 3.827176809310913
+    x: -1.557168960571289
+    y: 1.5870020389556885
     yaw: 0.0
 
   - name: "MIDDLE OF ROOM"
