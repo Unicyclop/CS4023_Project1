@@ -6,17 +6,17 @@
 navigation_enabled: false
 
 tour_stops:
-  - name: "Stop 1"
-    x: 1.0
-    y: 0.0
+  - name: "DOORWAY"
+    x: -7.162113189697266
+    y: 3.827176809310913
     yaw: 0.0
 
-  - name: "Stop 2"
-    x: 2.0
-    y: 1.0
+  - name: "MIDDLE OF ROOM"
+    x: -7.162113189697266
+    y: 3.827176809310913
     yaw: 1.57
 
-  - name: "Stop 3"
-    x: 0.0
-    y: 2.0
+  - name: "BACK OF ROOM"
+    x: -14.61579704284668
+    y: 7.129697799682617
     yaw: 3.14
