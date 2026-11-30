@@ -3,7 +3,7 @@
 # Replace with verified map coordinates before physical testing.
 
 # Set to true only after verifying the map and tour-stop coordinates.
-navigation_enabled: false
+navigation_enabled: true
 
 tour_stops:
   - name: "DOORWAY"
