@@ -11,9 +11,14 @@ from ament_index_python.packages import get_package_share_directory
 import rclpy
 from rclpy.signals import SignalHandlerOptions
 from action_msgs.msg import GoalStatus
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, BackUp
+from irobot_create_msgs.msg import (
+    HazardDetection,
+    HazardDetectionVector
+)
 from rclpy.action import ActionClient
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data  
 
 
 def load_tour_stops(config_filename="tour_stops.yaml"):
@@ -82,6 +87,20 @@ class TourGuide(Node):
         self.nav_client = ActionClient(
             self, NavigateToPose, "navigate_to_pose"
         )
+
+        # Nav2 backup action client
+        self.backup_client = ActionClient(
+            self, BackUp, "backup"
+        )
+
+        # Physical TurtleBot 4 bumper detection
+        self.hazard_sub = self.create_subscription(
+            HazardDetectionVector,
+            "/hazard_detection",
+            self._hazard_callback,
+            qos_profile_sensor_data
+        )
+
         self.lock = threading.Lock()
         self.goal_handle = None
         self.busy = False
@@ -89,6 +108,17 @@ class TourGuide(Node):
         self.full_tour = False
         self.tour_queue = []
         self.last_feedback_distance = None
+
+        # Current destination
+        self.current_stop = None
+
+        # Bumper recovery state
+        self.recovery_requested = False
+        self.recovery_in_progress = False
+        self.bump_active = False
+
+        # Backup action tracking
+        self.backup_goal_handle = None
 
         self.get_logger().info("Tour guide ready. Waiting for a command.")
 
@@ -129,6 +159,7 @@ class TourGuide(Node):
                 return
 
             stop_name = self.tour_queue.pop(0)
+            self.current_stop = stop_name
 
         if not self.nav_client.wait_for_server(timeout_sec=2.0):
             self.get_logger().error("Nav2 action server is unavailable.")
@@ -172,6 +203,54 @@ class TourGuide(Node):
         # Register the callback outside the lock.
         future.add_done_callback(self._goal_response_callback)
 
+
+    #Adding bumper callback to handle hazard detection
+    def _hazard_callback(self, msg):
+
+        bump_detected = any(
+        detection.type == HazardDetection.BUMP
+        for detection in msg.detections
+    )
+
+        with self.lock:
+
+        # Only respond to a new bumper collision
+            new_bump = bump_detected and not self.bump_active
+
+        self.bump_active = bump_detected
+
+        if not new_bump:
+            return
+
+        if not self.busy or self.cancel_requested:
+            return
+
+        if self.recovery_in_progress:
+            return
+
+        if self.current_stop is None:
+            return
+
+        self.recovery_requested = True
+        self.recovery_in_progress = True
+
+        handle = self.goal_handle
+
+        self.get_logger().warn(
+        "BUMPER COLLISION DETECTED!"
+    )
+
+        # Cancel the current navigation goal
+        if handle is not None:
+            self.get_logger().warn(
+            "Canceling navigation for bumper recovery."
+        )
+        handle.cancel_goal_async()
+
+
+
+
+
     def _goal_response_callback(self, future):
         try:
             handle = future.result()
@@ -187,7 +266,9 @@ class TourGuide(Node):
 
         with self.lock:
             self.goal_handle = handle
-            should_cancel = self.cancel_requested
+            should_cancel = (
+                self.cancel_requested or self.recovery_requested
+            )
 
         self.get_logger().info("Navigation goal accepted.")
 
@@ -218,12 +299,29 @@ class TourGuide(Node):
 
         with self.lock:
             canceled = self.cancel_requested
+
+            recovering = (
+                self.recovery_requested and not canceled
+            )
+
             self.goal_handle = None
             self.last_feedback_distance = None
 
+        # Bumper caused cancellation
+        if recovering:
+            self.get_logger().warn(
+                "Navigation canceled due to bumper collision. "
+                "Initiating recovery maneuver."
+            )
+            self._start_backup()
+            return
+
+        # User canceled navigation
         if canceled or result.status == GoalStatus.STATUS_CANCELED:
             self.get_logger().warn("Tour navigation canceled.")
             self._finish_navigation()
+
+        # Navigation succeeded    
         elif result.status == GoalStatus.STATUS_SUCCEEDED:
             self.get_logger().info("Tour stop reached.")
 
@@ -254,14 +352,159 @@ class TourGuide(Node):
                 return
 
             self.cancel_requested = True
+            self.recovery_requested = False
             self.tour_queue.clear()
+            
             handle = self.goal_handle
+            backup_handle = self.backup_goal_handle
 
         if handle is not None:
             handle.cancel_goal_async()
             print("Navigation cancellation requested.")
         else:
             print("Cancellation queued while goal is being submitted.")
+
+        if backup_handle is not None:
+            backup_handle.cancel_goal_async()
+            print("Backup cancellation requested.")
+
+
+
+    # Start backup
+    def _start_backup(self):
+
+        if not self.backup_client.wait_for_server(timeout_sec=2.0):
+
+            self.get_logger().error(
+            "Nav2 backup action server unavailable."
+            )
+
+            self._finish_navigation()
+            return
+
+        with self.lock:
+            canceled = self.cancel_requested
+
+        if canceled:
+            self._finish_navigation()
+            return
+
+        self.get_logger().warn(
+            "Backing away from obstacle."
+            )
+
+        goal = BackUp.Goal()
+
+        # Reverse 0.15 meters
+        goal.target.x = 0.15
+
+        # Backup speed
+        goal.speed = 0.10
+
+        # Maximum backup time
+        goal.time_allowance.sec = 3
+
+        future = self.backup_client.send_goal_async(goal)
+
+        future.add_done_callback(
+            self._backup_goal_response_callback
+        )
+
+
+    # Check if Nav2 accepted backup goal
+    def _backup_goal_response_callback(self, future):
+
+        try:
+            handle = future.result()
+
+        except Exception as exc:
+            self.get_logger().error(
+                f"Backup request failed: {exc}"
+            )
+            self._finish_navigation()
+            return
+
+        if not handle.accepted:
+
+            self.get_logger().error(
+                "Nav2 rejected backup request."
+            )
+
+            self._finish_navigation()
+            return
+
+        with self.lock:
+            self.backup_goal_handle = handle
+            canceled = self.cancel_requested
+
+        if canceled:
+            handle.cancel_goal_async()
+
+        result_future = handle.get_result_async()
+
+        result_future.add_done_callback(
+            self._backup_result_callback
+        )
+
+
+
+    # Resume navigation after backing up
+    def _backup_result_callback(self, future):
+
+        try:
+            result = future.result()
+
+        except Exception as exc:
+            self.get_logger().error(
+                f"Backup result error: {exc}"
+            )
+            self._finish_navigation()
+            return
+
+        with self.lock:
+
+            canceled = self.cancel_requested
+
+            self.backup_goal_handle = None
+
+            stop_name = self.current_stop
+
+            if (
+                not canceled
+                and result.status == GoalStatus.STATUS_SUCCEEDED
+                and stop_name is not None
+            ):
+
+                # End recovery mode
+                self.recovery_requested = False
+                self.recovery_in_progress = False
+
+                # Put interrupted destination back at the front
+                self.tour_queue.insert(0, stop_name)
+
+        if canceled:
+            self.get_logger().warn(
+                "Recovery canceled by user."
+            )
+            self._finish_navigation()
+            return
+
+        if result.status != GoalStatus.STATUS_SUCCEEDED:
+
+            self.get_logger().error(
+                "Backup failed. Stopping tour."
+            )
+
+            self._finish_navigation()
+            return
+
+        self.get_logger().info(
+            "Backup successful. Resuming previous destination."
+        )
+
+        self._send_next_goal()
+
+
 
     def _reset_locked(self):
         self.busy = False
@@ -270,6 +513,11 @@ class TourGuide(Node):
         self.tour_queue.clear()
         self.goal_handle = None
         self.last_feedback_distance = None
+
+        self.current_stop = None
+        self.recovery_requested = False
+        self.recovery_in_progress = False
+        self.backup_goal_handle = None
 
     def _finish_navigation(self):
         with self.lock:
