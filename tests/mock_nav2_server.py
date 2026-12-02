@@ -9,7 +9,7 @@ import threading
 
 import rclpy
 from action_msgs.msg import GoalStatus
-from nav2_msgs.action import NavigateToPose
+from nav2_msgs.action import NavigateToPose, BackUp
 from rclpy.action import ActionServer, CancelResponse, GoalResponse
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.node import Node
@@ -33,9 +33,44 @@ class MockNav2Server(Node):
             cancel_callback=self.cancel_callback,
         )
 
+        self._backup_server = ActionServer(
+            self,
+            BackUp,
+            "backup",
+            execute_callback=self.backup_callback,
+            cancel_callback=self.cancel_callback,
+        )
+
         self.get_logger().info(
             "Mock Nav2 server ready. Waiting for navigation goals."
         )
+
+
+    def backup_callback(self, goal_handle):
+        """Simulate a backup maneuver without moving a robot."""
+
+        self.get_logger().info(
+            "Mock backup maneuver started."
+        )
+
+        for step in range(10):
+            if goal_handle.is_cancel_requested:
+                goal_handle.canceled()
+                self.get_logger().warn("Mock backup canceled.")
+                return BackUp.Result()
+
+            time.sleep(0.2)
+
+        if goal_handle.is_cancel_requested:
+            goal_handle.canceled()
+        else:
+            goal_handle.succeed()
+            self.get_logger().info(
+                "Mock backup completed successfully."
+            )
+
+        return BackUp.Result()
+
 
     def goal_callback(self, goal_request):
         if self.accept_delay > 0:
