@@ -149,6 +149,11 @@ class TourGuide(Node):
             self.cancel_requested = False
             self.full_tour = full_tour
             self.tour_queue = list(stop_names)
+            # count how many stops are in the queue
+            self.get_logger().info(
+                f"Starting tour with {len(self.tour_queue)} destinations: "
+                f"{self.tour_queue}"
+            )
 
         self._send_next_goal()
 
@@ -160,6 +165,11 @@ class TourGuide(Node):
 
             stop_name = self.tour_queue.pop(0)
             self.current_stop = stop_name
+            # Count remaining stops in queue
+            self.get_logger().info(
+                f"Next destination: {stop_name}. "
+                f"Destinations remaining in queue: {len(self.tour_queue)}"
+            )
 
         if not self.nav_client.wait_for_server(timeout_sec=2.0):
             self.get_logger().error("Nav2 action server is unavailable.")
@@ -327,6 +337,11 @@ class TourGuide(Node):
 
             with self.lock:
                 remaining_stops = len(self.tour_queue)
+                # Check full tour status
+                self.get_logger().info(
+                    f"Navigation result status: {result.status}. "
+                    f"Remaining destinations: {remaining_stops}"
+                )
 
             if remaining_stops == 0:
                 if self.full_tour:
