@@ -214,51 +214,45 @@ class TourGuide(Node):
         future.add_done_callback(self._goal_response_callback)
 
 
-    #Adding bumper callback to handle hazard detection
-    def _hazard_callback(self, msg):
 
+    def _hazard_callback(self, msg):
         bump_detected = any(
-        detection.type == HazardDetection.BUMP
-        for detection in msg.detections
-    )
+            detection.type == HazardDetection.BUMP
+            for detection in msg.detections
+        )
 
         with self.lock:
-
-        # Only respond to a new bumper collision
+            # Only respond to a new bumper collision.
             new_bump = bump_detected and not self.bump_active
+            self.bump_active = bump_detected
 
-        self.bump_active = bump_detected
+            if not new_bump:
+                return
 
-        if not new_bump:
-            return
+            if not self.busy or self.cancel_requested:
+                return
 
-        if not self.busy or self.cancel_requested:
-            return
+            if self.recovery_in_progress:
+                return
 
-        if self.recovery_in_progress:
-            return
+            if self.current_stop is None:
+                return
 
-        if self.current_stop is None:
-            return
+            self.recovery_requested = True
+            self.recovery_in_progress = True
 
-        self.recovery_requested = True
-        self.recovery_in_progress = True
-
-        handle = self.goal_handle
+            handle = self.goal_handle
 
         self.get_logger().warn(
-        "BUMPER COLLISION DETECTED!"
-    )
+            "BUMPER COLLISION DETECTED!"
+        )
 
-        # Cancel the current navigation goal
+        # Cancel the current navigation goal if it exists.
         if handle is not None:
             self.get_logger().warn(
-            "Canceling navigation for bumper recovery."
-        )
-        handle.cancel_goal_async()
-
-
-
+                "Canceling navigation for bumper recovery."
+            )
+            handle.cancel_goal_async()
 
 
     def _goal_response_callback(self, future):
