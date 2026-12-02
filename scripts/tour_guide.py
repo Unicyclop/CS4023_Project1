@@ -413,7 +413,7 @@ class TourGuide(Node):
         goal.speed = 0.10
 
         # Maximum backup time
-        goal.time_allowance.sec = 3
+        goal.time_allowance.sec = 15
 
         future = self.backup_client.send_goal_async(goal)
 
