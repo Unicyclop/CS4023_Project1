@@ -568,7 +568,10 @@ class TourGuide(Node):
         if result.status != GoalStatus.STATUS_SUCCEEDED:
 
             self.get_logger().error(
-                "Backup failed. Stopping tour."
+                f"Backup failed. "
+                f"Status: {result.status}, "
+                f"Error code: {result.result.error_code}, "
+                f"Error message: {result.result.error_msg}"
             )
 
             self._finish_navigation()
