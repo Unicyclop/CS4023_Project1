@@ -18,7 +18,12 @@ from irobot_create_msgs.msg import (
 )
 from rclpy.action import ActionClient
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data  
+from rclpy.qos import qos_profile_sensor_data
+
+# Get robots current location
+from tf2_ros import Buffer, TransformListener, TransformException
+from rclpy.time import Time
+from rclpy.duration import Duration
 
 
 def load_tour_stops(config_filename="tour_stops.yaml"):
@@ -108,6 +113,10 @@ class TourGuide(Node):
         self.full_tour = False
         self.tour_queue = []
         self.last_feedback_distance = None
+
+        # Path optimization
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         # Current destination
         self.current_stop = None
@@ -213,6 +222,62 @@ class TourGuide(Node):
         # Register the callback outside the lock.
         future.add_done_callback(self._goal_response_callback)
 
+
+    # Path optimization: Get the robot's current position in the map frame
+    def get_robot_position(self):
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                "map",
+                "base_link",
+                Time(),
+                timeout=Duration(seconds=1.0)
+            )
+
+            x = transform.transform.translation.x
+            y = transform.transform.translation.y
+
+            return x, y
+
+        except TransformException as exc:
+            self.get_logger().error(
+                f"Could not get robot position: {exc}"
+            )
+            return None
+
+
+    # Optimize list of tour stops
+    def optimize_tour(self, stop_names, start_position):
+
+        current_x, current_y = start_position
+
+        remaining_stops = list(stop_names)
+        optimized_stops = []
+
+        while remaining_stops:
+
+            closest_stop = None
+            shortest_distance = float('inf')
+
+            for stop_name in remaining_stops:
+
+                x, y, yaw = TOUR_STOPS[stop_name]
+
+                distance = math.sqrt(
+                    (x - current_x) ** 2 +
+                    (y - current_y) ** 2
+                )
+
+                if distance < shortest_distance:
+                    shortest_distance = distance
+                    closest_stop = stop_name
+
+            optimized_stops.append(closest_stop)
+
+            current_x, current_y, yaw = TOUR_STOPS[closest_stop]
+
+            remaining_stops.remove(closest_stop)
+
+        return optimized_stops
 
 
     def _hazard_callback(self, msg):
@@ -611,9 +676,10 @@ def main(args=None):
             print("\n========== TurtleBot 4 Tour Guide ==========")
             print("1. Show available tour stops")
             print("2. Navigate to a selected stop")
-            print("3. Start the complete tour")
-            print("4. Cancel current navigation")
-            print("5. Exit")
+            print("3. Start the complete tour (original order)")
+            print("4. Optimize tour order based on current location")
+            print("5. Cancel current navigation")
+            print("6. Exit")
 
             choice = input("Select an option: ").strip()
 
@@ -640,9 +706,32 @@ def main(args=None):
                 node.start_navigation(list(TOUR_STOPS), full_tour=True)
 
             elif choice == "4":
-                node.cancel_navigation()
+
+                # Get the robot's current position
+                start_position = node.get_robot_position()
+
+                if start_position is None:
+                    print("Unable to determine robot position. "
+                          "Cannot optimize tour.")
+                    continue
+
+                # Calculate optimized tour order based on current position
+                optimized_stops = node.optimize_tour(
+                    list(TOUR_STOPS), start_position
+                )
+
+                print("Optimized tour order:")
+
+                for index, stop in enumerate(optimized_stops, 1):
+                    print(f"{index}. {stop}")
+
+                # Start navigation with the optimized order
+                node.start_navigation(optimized_stops, full_tour=True)
 
             elif choice == "5":
+                node.cancel_navigation()
+
+            elif choice == "6":
                 with node.lock:
                     active = node.busy
 
