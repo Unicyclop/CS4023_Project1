@@ -1,4 +1,4 @@
-image: test_room.pgm
+image: keep_out_test_room.pgm
 mode: trinary
 resolution: 0.050
 origin: [-19.678, -4.547, 0]
