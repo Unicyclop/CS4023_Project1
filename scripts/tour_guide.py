@@ -11,7 +11,8 @@ from ament_index_python.packages import get_package_share_directory
 import rclpy
 from rclpy.signals import SignalHandlerOptions
 from action_msgs.msg import GoalStatus
-from nav2_msgs.action import NavigateToPose, BackUp
+from nav2_msgs.action import NavigateToPose, BackUp, ComputePathToPose
+from geometry_msgs.msg import PoseStamped
 from irobot_create_msgs.msg import (
     HazardDetection,
     HazardDetectionVector
@@ -24,6 +25,7 @@ from rclpy.qos import qos_profile_sensor_data
 from tf2_ros import Buffer, TransformListener, TransformException
 from rclpy.time import Time
 from rclpy.duration import Duration
+
 
 
 def load_tour_stops(config_filename="tour_stops.yaml"):
@@ -96,6 +98,11 @@ class TourGuide(Node):
         # Nav2 backup action client
         self.backup_client = ActionClient(
             self, BackUp, "backup"
+        )
+
+        # Nav2 path optimization action client
+        self.path_client = ActionClient(
+            self, ComputePathToPose, "compute_path_to_pose"
         )
 
         # Physical TurtleBot 4 bumper detection
@@ -223,6 +230,25 @@ class TourGuide(Node):
         future.add_done_callback(self._goal_response_callback)
 
 
+    # Nav2 path opitimization: Calculate the path length to a destination using Nav2's ComputePathToPose action
+    def calculate_path_distance(self, path):
+
+        total_distance = 0.0
+
+        for i in range(1, len(path.poses)):
+
+            previous = path.poses[i - 1].pose.position
+            current = path.poses[i].pose.position
+
+            distance = math.sqrt(
+                (current.x - previous.x) ** 2 +
+                (current.y - previous.y) ** 2
+            )
+
+            total_distance += distance
+
+        return total_distance
+
     # Path optimization: Get the robot's current position in the map frame
     def get_robot_position(self):
         try:
@@ -279,6 +305,198 @@ class TourGuide(Node):
 
         return optimized_stops
 
+
+        # add path nav2 method
+        # Get the robot's current pose in the map frame.
+    def get_robot_pose(self):
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                    "map",
+                    "base_link",
+                    Time(),
+                    timeout=Duration(seconds=2.0)
+                )
+
+            pose = PoseStamped()
+            pose.header.frame_id = "map"
+            pose.header.stamp = self.get_clock().now().to_msg()
+
+            pose.pose.position.x = transform.transform.translation.x
+            pose.pose.position.y = transform.transform.translation.y
+            pose.pose.position.z = transform.transform.translation.z
+            pose.pose.orientation = transform.transform.rotation
+
+            return pose
+
+        except TransformException as exc:
+            self.get_logger().error(
+                f"Could not get robot pose: {exc}"
+            )
+            return None
+
+
+
+
+    # Make a map-frame pose for a named tour destination.
+    def make_stop_pose(self, stop_name):
+        x, y, yaw = TOUR_STOPS[stop_name]
+
+        pose = PoseStamped()
+        pose.header.frame_id = "map"
+        pose.header.stamp = self.get_clock().now().to_msg()
+
+        pose.pose.position.x = x
+        pose.pose.position.y = y
+
+        pose.pose.orientation.z = math.sin(yaw / 2.0)
+        pose.pose.orientation.w = math.cos(yaw / 2.0)
+
+        return pose
+
+
+
+    # Wait for an asynchronous ROS action future.
+    def wait_for_action_future(self, future, timeout_sec):
+        finished = threading.Event()
+
+        future.add_done_callback(
+            lambda completed_future: finished.set()
+        )
+
+        if not finished.wait(timeout_sec):
+            raise TimeoutError(
+                f"Timed out waiting {timeout_sec} seconds for Nav2 planner."
+            )
+
+        return future.result()
+
+
+
+    # Calculate the length of a path returned by Nav2.
+    def calculate_path_distance(self, path):
+        total_distance = 0.0
+
+        for index in range(1, len(path.poses)):
+            previous = path.poses[index - 1].pose.position
+            current = path.poses[index].pose.position
+
+            total_distance += math.sqrt(
+                (current.x - previous.x) ** 2 +
+                (current.y - previous.y) ** 2
+        )
+
+        return total_distance
+
+
+    # Ask Nav2 to plan from a supplied start pose to one destination.
+    def get_nav2_path_distance(self, start_pose, stop_name):
+
+        if not self.path_client.wait_for_server(timeout_sec=5.0):
+            raise RuntimeError(
+                "Nav2 ComputePathToPose action server is unavailable."
+            )
+
+        goal = ComputePathToPose.Goal()
+
+        goal.start = start_pose
+        goal.start.header.frame_id = "map"
+        goal.start.header.stamp = self.get_clock().now().to_msg()
+
+        goal.use_start = True
+
+        goal.goal = self.make_stop_pose(stop_name)
+
+        goal.planner_id = ""
+
+        goal_future = self.path_client.send_goal_async(goal)
+
+        goal_handle = self.wait_for_action_future(
+            goal_future, 15.0
+        )
+
+        if not goal_handle.accepted:
+            raise RuntimeError(
+                f"Nav2 rejected the path request for {stop_name}."
+            )
+
+        result_future = goal_handle.get_result_async()
+
+        wrapped_result = self.wait_for_action_future(
+            result_future, 30.0
+        )
+
+        if wrapped_result.status != GoalStatus.STATUS_SUCCEEDED:
+            raise RuntimeError(
+                f"Nav2 could not calculate a path to {stop_name}; "
+                f"action status was {wrapped_result.status}."
+            )
+
+        path = wrapped_result.result.path
+
+        if not path.poses:
+            raise RuntimeError(
+                f"Nav2 returned an empty path to {stop_name}."
+            )
+
+        return self.calculate_path_distance(path)
+
+
+
+    # Optimize tour order using Nav2's planned path lengths.
+    def optimize_tour_nav2(self, stop_names, start_pose):
+
+        remaining_stops = list(stop_names)
+        optimized_stops = []
+
+        current_pose = start_pose
+
+        while remaining_stops:
+
+            shortest_stop = None
+            shortest_distance = float("inf")
+
+            for stop_name in remaining_stops:
+
+                try:
+                    distance = self.get_nav2_path_distance(
+                        current_pose,
+                        stop_name
+                    )
+
+                    self.get_logger().info(
+                        f"Nav2 path to {stop_name}: {distance:.2f} m"
+                    )
+
+                    if distance < shortest_distance:
+                        shortest_distance = distance
+                        shortest_stop = stop_name
+
+                except (RuntimeError, TimeoutError) as exc:
+                    self.get_logger().warn(
+                        f"Skipping {stop_name} for this selection: {exc}"
+                    )
+
+            if shortest_stop is None:
+                raise RuntimeError(
+                    "Nav2 could not find a valid path to any remaining "
+                    "tour destination. The optimized tour was not started."
+                )
+
+            optimized_stops.append(shortest_stop)
+            remaining_stops.remove(shortest_stop)
+
+            current_pose = self.make_stop_pose(shortest_stop)
+
+            self.get_logger().info(
+                f"Selected next stop: {shortest_stop} "
+                f"(planned path: {shortest_distance:.2f} m)"
+            )
+
+        return optimized_stops
+
+
+
+    
 
     def _hazard_callback(self, msg):
         bump_detected = any(
@@ -681,8 +899,9 @@ def main(args=None):
             print("2. Navigate to a selected stop")
             print("3. Start the complete tour (original order)")
             print("4. Optimize tour order based on current location")
-            print("5. Cancel current navigation")
-            print("6. Exit")
+            print("5. Optimize tour order using Nav2 path distance")
+            print("6. Cancel current navigation")
+            print("7. Exit")
 
             choice = input("Select an option: ").strip()
 
@@ -732,9 +951,36 @@ def main(args=None):
                 node.start_navigation(optimized_stops, full_tour=True)
 
             elif choice == "5":
-                node.cancel_navigation()
+
+                # Get the robot's current pose
+                start_pose = node.get_robot_pose()
+
+                if start_pose is None:
+                    print("Unable to determine robot pose. Cannot optimize tour.")
+                    continue
+
+                try:
+                    # Calculate optimized order using Nav2 path distances
+                    optimized_stops = node.optimize_tour_nav2(
+                        list(TOUR_STOPS), start_pose
+                    )
+
+                except (RuntimeError, TimeoutError) as exc:
+                    print(f"Nav2 optimization failed: {exc}")
+                    continue
+
+                print("Nav2 optimized tour order:")
+
+                for index, stop in enumerate(optimized_stops, 1):
+                    print(f"{index}. {stop}")
+
+                # Start navigation using the optimized order
+                node.start_navigation(optimized_stops, full_tour=True)
 
             elif choice == "6":
+                node.cancel_navigation()
+
+            elif choice == "7":
                 with node.lock:
                     active = node.busy
 
